@@ -108,7 +108,14 @@ case "$TARGET" in
         ;;
     aarch64-apple-ios)
         SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)
-        CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="$IOS_LINK_ARGS"
+        # Rust passes -nodefaultlibs. Clang's dynamic availability checks
+        # in the Dynarmic C++ objects need Apple's target-specific builtins.
+        CLANG_BUILTINS=$(xcrun --sdk iphoneos clang -target arm64-apple-ios"$IPHONEOS_DEPLOYMENT_TARGET" -print-libgcc-file-name)
+        if [ ! -f "$CLANG_BUILTINS" ]; then
+            echo "Missing iOS Clang builtins archive: $CLANG_BUILTINS" >&2
+            exit 1
+        fi
+        CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="$IOS_LINK_ARGS -C link-arg=$CLANG_BUILTINS"
         export SDKROOT CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS
         ;;
 esac
