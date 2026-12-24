@@ -17,34 +17,43 @@ writable and executable rather than being RWX.
   build against the Boost version used for the iOS toolchain.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
----
- .../oaknut/include/oaknut/code_block.hpp      | 131 +++++++++++++++++-
- .../backend/arm64/a32_address_space.cpp       |   1 +
- src/dynarmic/backend/arm64/address_space.cpp  |   6 +-
- .../backend/block_range_information.cpp       |  15 +-
- .../backend/block_range_information.h         |   6 +-
- src/dynarmic/common/spin_lock_arm64.cpp       |  20 +++
- 6 files changed, 162 insertions(+), 17 deletions(-)
+Local compatibility change: for iOS 16, use a single mapping with checked
+RW/RX transitions, rather than requiring an external breakpoint handler.
+Keep the external server path and its cache ownership on other devices.
 
+---
 diff --git a/externals/oaknut/include/oaknut/code_block.hpp b/externals/oaknut/include/oaknut/code_block.hpp
-index bfa87d96..559f7caa 100644
+index bfa87d9..a81ffb2 100644
 --- a/externals/oaknut/include/oaknut/code_block.hpp
 +++ b/externals/oaknut/include/oaknut/code_block.hpp
-@@ -14,6 +14,8 @@
+@@ -14,6 +14,9 @@
  #elif defined(__APPLE__)
  #    include <TargetConditionals.h>
  #    include <libkern/OSCacheControl.h>
++#    include <cstdio>
 +#    include <mach/mach.h>
 +#    include <mach/vm_map.h>
  #    include <pthread.h>
  #    include <sys/mman.h>
  #    include <unistd.h>
-@@ -23,6 +25,41 @@
+@@ -23,6 +26,53 @@
  
  namespace oaknut {
  
 +#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
 +namespace detail {
++
++// The debugger flag only grants the process permission to use legacy JIT;
++// it does not imply a live server for the breakpoint protocol. Scope this
++// compatibility path to the iOS 16 family; keep other releases unchanged.
++inline bool use_ios16_single_mapping()
++{
++    if (__builtin_available(iOS 17.0, *))
++        return false;
++    if (__builtin_available(iOS 16.0, *))
++        return true;
++    return false;
++}
 +
 +struct ReusableJitRegion {
 +    std::uint32_t* memory = nullptr;
@@ -81,12 +90,25 @@ index bfa87d96..559f7caa 100644
  class CodeBlock {
  public:
      explicit CodeBlock(std::size_t size)
-@@ -31,7 +68,47 @@ public:
+@@ -31,7 +81,60 @@ public:
  #if defined(_WIN32)
          m_memory = (std::uint32_t*)VirtualAlloc(nullptr, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
  #elif defined(__APPLE__)
 -#    if TARGET_OS_IPHONE
 +#    if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++        if (detail::use_ios16_single_mapping()) {
++            // One cache, no RWX mapping and no external breakpoint service.
++            // EmitPrelude and later emissions use unprotect()/protect().
++            void* region = mmap(nullptr, size, PROT_READ | PROT_WRITE,
++                                MAP_ANON | MAP_PRIVATE, -1, 0);
++            if (region == MAP_FAILED) {
++                std::perror("HyperHLE iOS 16 JIT: mmap RW");
++                throw std::bad_alloc{};
++            }
++            m_memory = m_wmemory = static_cast<std::uint32_t*>(region);
++            std::fputs("HyperHLE JIT: iOS 16 single mapping (RW/RX)\n", stderr);
++            return;
++        }
 +        auto& reusable_region = detail::reusable_jit_region();
 +        if (reusable_region.memory != nullptr) {
 +            if (reusable_region.in_use || reusable_region.size != size)
@@ -130,7 +152,7 @@ index bfa87d96..559f7caa 100644
          m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
  #    else
          m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
-@@ -44,8 +121,18 @@ public:
+@@ -44,8 +147,18 @@ public:
          m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
  #endif
  
@@ -149,11 +171,15 @@ index bfa87d96..559f7caa 100644
      }
  
      ~CodeBlock()
-@@ -56,6 +143,14 @@ public:
+@@ -56,6 +169,18 @@ public:
  #if defined(_WIN32)
          VirtualFree((void*)m_memory, 0, MEM_RELEASE);
  #else
 +#    if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++        if (m_wmemory == m_memory) {
++            munmap(m_memory, m_size);
++            return;
++        }
 +        auto& reusable_region = detail::reusable_jit_region();
 +        if (reusable_region.memory == m_memory && reusable_region.writable_memory == m_wmemory) {
 +            reusable_region.in_use = false;
@@ -164,7 +190,7 @@ index bfa87d96..559f7caa 100644
          munmap(m_memory, m_size);
  #endif
      }
-@@ -70,11 +165,23 @@ public:
+@@ -70,11 +195,29 @@ public:
          return m_memory;
      }
  
@@ -183,17 +209,29 @@ index bfa87d96..559f7caa 100644
  #if defined(__APPLE__) && !TARGET_OS_IPHONE
          pthread_jit_write_protect_np(1);
 -#elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
++#elif defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++        if (m_wmemory == m_memory &&
++            mprotect(m_memory, m_size, PROT_READ | PROT_EXEC) != 0) {
++            std::perror("HyperHLE iOS 16 JIT: mprotect RX");
++            throw std::bad_alloc{};
++        }
 +#elif defined(__APPLE__) && TARGET_OS_IPHONE && TARGET_OS_SIMULATOR
 +        mprotect(m_memory, m_size, PROT_READ | PROT_EXEC);
 +#elif defined(__NetBSD__) || defined(__OpenBSD__)
          mprotect(m_memory, m_size, PROT_READ | PROT_EXEC);
  #endif
      }
-@@ -83,11 +190,23 @@ public:
+@@ -83,11 +226,29 @@ public:
      {
  #if defined(__APPLE__) && !TARGET_OS_IPHONE
          pthread_jit_write_protect_np(0);
 -#elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
++#elif defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++        if (m_wmemory == m_memory &&
++            mprotect(m_memory, m_size, PROT_READ | PROT_WRITE) != 0) {
++            std::perror("HyperHLE iOS 16 JIT: mprotect RW");
++            throw std::bad_alloc{};
++        }
 +#elif defined(__APPLE__) && TARGET_OS_IPHONE && TARGET_OS_SIMULATOR
 +        mprotect(m_memory, m_size, PROT_READ | PROT_WRITE);
 +#elif defined(__NetBSD__) || defined(__OpenBSD__)
@@ -214,7 +252,7 @@ index bfa87d96..559f7caa 100644
      void invalidate(std::uint32_t* mem, std::size_t size)
      {
  #if defined(__APPLE__)
-@@ -136,8 +255,12 @@ public:
+@@ -136,8 +297,12 @@ public:
      }
  
  protected:

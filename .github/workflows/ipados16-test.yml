@@ -1,0 +1,84 @@
+name: iPadOS 16 compatibility test IPA
+
+on:
+  push:
+    branches: [ipados16-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipados16-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      HYPERHLE_VERSION: '1.5.11'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout pinned fork branch
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Select Xcode
+        run: |
+          set -eu
+          xcode=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+      - name: Install build tools
+        run: |
+          if [[ -n "$(brew list --versions openssl@1.1)" ]]; then
+            brew unlink openssl@1.1
+          fi
+          openssl_link="$(brew --prefix)/bin/openssl"
+          if [[ -L "$openssl_link" && "$(readlink "$openssl_link")" == */openssl@1.1/* ]]; then
+            unlink "$openssl_link"
+          fi
+          brew install ninja ldid
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-ios
+      - name: Cache Boost headers
+        id: boost
+        uses: actions/cache@v4
+        with:
+          path: vendor/boost
+          key: boost-1.81.0-ios
+      - name: Download Boost headers
+        if: steps.boost.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 5 --retry-all-errors -o boost.tar.gz https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz
+          mkdir -p vendor
+          tar xzf boost.tar.gz -C vendor
+          mv vendor/boost_1_81_0 vendor/boost
+      - name: Set up CMake
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.29.0"
+      - name: Build shared SDL
+        run: sh platform/ios/scripts/build-sdl-shared.sh iphoneos
+      - name: Build HyperHLE iOS host and core
+        run: sh platform/ios/scripts/build-host.sh iphoneos Release
+      - name: Package and verify ordinary TrollStore IPA
+        run: |
+          sh platform/ios/scripts/package-ipa.sh --trollstore
+          sh platform/ios/scripts/verify-ipa.sh --trollstore dist/HyperHLE-iOS-trollstore.ipa
+          shasum -a 256 dist/HyperHLE-iOS-trollstore.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperHLE-iPadOS16-test
+          path: dist/HyperHLE-iOS-trollstore.ipa
+          if-no-files-found: error
+          compression-level: 0

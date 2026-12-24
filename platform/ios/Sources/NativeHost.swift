@@ -1078,6 +1078,71 @@ private extension View {
     }
 }
 
+// SwiftUI's exclusive LongPress/Tap pair can swallow short taps on iOS 15/16.
+// Use UIKit's explicit recognizer failure dependency on those versions, while
+// retaining the existing SwiftUI interactions on later iOS.
+private struct LegacyGameTileInteraction: UIViewRepresentable {
+    let name: String
+    let editing: Bool
+    let launch: () -> Void
+    let edit: () -> Void
+
+    final class InteractionView: UIView {
+        var editing = false
+        var launch: () -> Void = {}
+        var edit: () -> Void = {}
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isAccessibilityElement = true
+            accessibilityTraits = .button
+            let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
+            hold.minimumPressDuration = 0.5
+            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+            tap.require(toFail: hold)
+            addGestureRecognizer(hold)
+            addGestureRecognizer(tap)
+            accessibilityCustomActions = [
+                UIAccessibilityCustomAction(name: "Edit games", target: self,
+                                            selector: #selector(accessibilityEdit))
+            ]
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        @objc private func held(_ recognizer: UILongPressGestureRecognizer) {
+            if recognizer.state == .began { edit() }
+        }
+
+        @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
+            if recognizer.state == .ended && !editing { launch() }
+        }
+
+        override func accessibilityActivate() -> Bool {
+            guard !editing else { return false }
+            launch()
+            return true
+        }
+
+        @objc private func accessibilityEdit() -> Bool {
+            edit()
+            return true
+        }
+    }
+
+    func makeUIView(context: Context) -> InteractionView {
+        InteractionView(frame: .zero)
+    }
+
+    func updateUIView(_ view: InteractionView, context: Context) {
+        view.accessibilityLabel = name
+        view.editing = editing
+        view.launch = launch
+        view.edit = edit
+    }
+}
+
 private struct GameRow: View {
     let game: GameFile
     let index: Int
@@ -1109,43 +1174,61 @@ private struct GameRow: View {
         )
     }
 
+    private var tile: some View {
+        VStack(spacing: 3) {
+            Group {
+                if let icon = game.icon {
+                    Image(uiImage: icon).resizable().scaledToFill()
+                } else {
+                    ZStack {
+                        ClassicChrome.navigation
+                        Image(systemName: "gamecontroller.fill").foregroundStyle(.white)
+                    }
+                }
+            }
+            .frame(width: 57, height: 57)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+            .shadow(color: .black.opacity(0.45), radius: 1, y: 2)
+            Text(game.displayName)
+                .font(.custom("HelveticaNeue-Bold", size: 12))
+                .lineLimit(1)
+                .shadow(color: .black, radius: 1, y: 1)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var interactiveTile: some View {
+        if #available(iOS 17.0, *) {
+            tile
+                .gesture(LongPressGesture(minimumDuration: 0.5).exclusively(before: TapGesture())
+                    .onEnded { result in
+                        switch result {
+                        case .first: edit()
+                        case .second: if !editing { launch() }
+                        }
+                    })
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(game.displayName).accessibilityAddTraits(.isButton)
+                .accessibilityAction { if !editing { launch() } }
+                .accessibilityAction(named: Text("Edit games")) { edit() }
+        } else {
+            tile
+                .accessibilityHidden(true)
+                .overlay {
+                    LegacyGameTileInteraction(name: game.displayName, editing: editing,
+                                              launch: launch, edit: edit)
+                }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 3) {
             TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !editing || reduceMotion)) { tick in
                 let phase = tick.date.timeIntervalSinceReferenceDate * (2 * Double.pi / 0.30) + Double(index) * 1.7
                 ZStack(alignment: .topLeading) {
-                    VStack(spacing: 3) {
-                        Group {
-                            if let icon = game.icon {
-                                Image(uiImage: icon).resizable().scaledToFill()
-                            } else {
-                                ZStack {
-                                    ClassicChrome.navigation
-                                    Image(systemName: "gamecontroller.fill").foregroundStyle(.white)
-                                }
-                            }
-                        }
-                        .frame(width: 57, height: 57)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
-                        .shadow(color: .black.opacity(0.45), radius: 1, y: 2)
-                        Text(game.displayName)
-                            .font(.custom("HelveticaNeue-Bold", size: 12))
-                            .lineLimit(1)
-                            .shadow(color: .black, radius: 1, y: 1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(LongPressGesture(minimumDuration: 0.5).exclusively(before: TapGesture())
-                        .onEnded { result in
-                            switch result {
-                            case .first: edit()
-                            case .second: if !editing { launch() }
-                            }
-                        })
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(game.displayName).accessibilityAddTraits(.isButton)
-                    .accessibilityAction { if !editing { launch() } }
-                    .accessibilityAction(named: Text("Edit games")) { edit() }
+                    interactiveTile
                     if editing {
                         Button(action: delete) { ClassicRemoveBadge().frame(width: 44, height: 44) }
                             .buttonStyle(.plain)
